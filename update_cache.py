@@ -11,7 +11,8 @@ from google.oauth2 import service_account
 TZ          = timezone(timedelta(hours=8))
 TODAY       = datetime.now(TZ)
 DAYS_BACK   = 7   # fetch last 7 days to cover any late-arriving orders
-RET_DAYS_BACK = 30  # 退貨單另外回掃 30 天（15 天可抓到約 91%、30 天約 98%）
+RET_DAYS_BACK = 30  # 退貨單另外回掃 30 天，補抓後來被取消或調整金額的退貨單
+CANCEL_SEED_DAYS = 120  # 首次執行時，往前掃多少天來標記「既有的取消單」
 
 # ── SHOPLINE ─────────────────────────────────────────────────────────────────
 
@@ -19,10 +20,16 @@ SL_TOKEN  = os.environ["SHOPLINE_TOKEN"]
 SL_BASE   = "https://open.shopline.io/v1"
 SL_HEADS  = {"Authorization": f"Bearer {SL_TOKEN}", "User-Agent": "cache-updater"}
 
-def sl_fetch(start, end):
+def sl_fetch(start, end, by_updated=False):
+    """抓訂單。by_updated=True 改用 updated_at 篩（用來找「當天被變動」的訂單）。
+
+    default_visible_channels=true 是官方的「篩選線上訂單」參數，等同後台的「網店」頁籤。
+    """
     orders, previous_id = [], None
+    key = "updated" if by_updated else "created"
     while True:
-        params = {"created_after": start, "created_before": end, "per_page": 250}
+        params = {f"{key}_after": start, f"{key}_before": end, "per_page": 250,
+                  "default_visible_channels": "true"}
         if previous_id:
             params["previous_id"] = previous_id
         resp = requests.get(f"{SL_BASE}/orders", headers=SL_HEADS, params=params, timeout=120)
@@ -34,10 +41,15 @@ def sl_fetch(start, end):
         if len(items) < 250:
             break
         previous_id = items[-1]["id"]
-    return [o for o in orders if not o.get("channel")]
+    return orders
 
 def sl_fetch_returns(date_str):
-    """退貨單（/return_orders），已退款且非取消，按建立日期篩選（API 要求 UTC）"""
+    """退貨單（/return_orders），非取消，按建立日期篩選（API 要求 UTC）
+
+    不可加 payment_status_filter=refunded：退款要 2~3 週才會跑完，當下絕大多數
+    退貨單還是 pending，加了會只抓到零星幾張。後台「退貨總額」也是按退貨單成立
+    當下計算，不等退款完成，不加篩選才對得上。
+    """
     # 台灣 YYYY-MM-DD 00:00 ~ 23:59:59 轉成 UTC
     tz_tw = timezone(timedelta(hours=8))
     day_start = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=tz_tw)
@@ -48,7 +60,7 @@ def sl_fetch_returns(date_str):
     ret, previous_id = [], None
     while True:
         params = {"created_after": utc_start, "created_before": utc_end,
-                  "per_page": 250, "payment_status_filter": "refunded"}
+                  "per_page": 250}
         if previous_id:
             params["previous_id"] = previous_id
         resp = requests.get(f"{SL_BASE}/return_orders", headers=SL_HEADS, params=params, timeout=120)
@@ -63,22 +75,31 @@ def sl_fetch_returns(date_str):
         previous_id = items[-1]["id"]
     return ret
 
-def sl_agg(orders, return_orders=None):
-    gmv = cancelled = returns = 0
-    order_count = 0
+def sl_agg(orders, return_orders=None, cancel_amt=0, cancel_cnt=0):
+    """比照 SHOPLINE 後台（Shoplytics 首頁）的定義：
+
+    成交總額     = 當天「成立」的訂單總額（含已取消）
+    成交訂單總量 = 當天「成立」的訂單筆數（含已取消）
+    取消總額     = 當天「被取消」的訂單總額 —— 按變動發生日，不是下單日
+    退貨總額     = 當天「成立」的退貨單合計（不等退款跑完）
+    總營業額     = 成交總額 − 取消總額 − 退貨總額
+    總訂單量     = 成立筆數 − 當天取消筆數
+    平均訂單金額 = 總營業額 ÷ 總訂單量
+
+    （官方公式另有「＋編輯總額」一項，API 取不到，影響極小，此處略去。）
+    """
+    gmv = 0
+    created_count = 0
     for o in orders:
-        total = (o.get("total") or {}).get("dollars", 0) or 0
-        status = o.get("status", "")
-        gmv += total
-        if status == "cancelled":
-            cancelled += total
-        else:
-            order_count += 1
-    # 退貨金額從 /return_orders 拿，financial_status 欄位永遠是空的
+        gmv += (o.get("total") or {}).get("dollars", 0) or 0
+        created_count += 1
+    returns = 0
     if return_orders:
         for ro in return_orders:
             returns += (ro.get("total") or {}).get("dollars", 0) or 0
-    revenue = gmv - cancelled - returns  # 總營業額 = 成交總額 − 取消 − 退貨
+    cancelled = cancel_amt
+    order_count = created_count - cancel_cnt
+    revenue = gmv - cancelled - returns
     return {
         "gmv":      round(gmv),
         "revenue":  round(revenue),
@@ -87,7 +108,8 @@ def sl_agg(orders, return_orders=None):
         "orders":   order_count,
         "sessions": 0,
         "cvr":      0,
-        "aov":      round(gmv / order_count) if order_count else 0,
+        # 後台「平均訂單金額」＝ 總營業額 ÷ 總訂單量（扣過取消與退貨），不是成交總額
+        "aov":      round(revenue / order_count) if order_count else 0,
     }
 
 def fetch_product_gender_map():
@@ -137,6 +159,26 @@ def update_shopline():
     except FileNotFoundError:
         disc_cache = {}
 
+    # 取消要記在「變動發生當日」，但訂單沒有 cancelled_at 欄位，只能用 updated_at 當代理。
+    # 一筆早就取消、後來又被碰到的訂單，updated_at 會變成後來那天，因此必須靠 seen 記住
+    # 「這筆已經認列過了」。首次執行時 seen 是空的，會把所有舊的取消單誤算成今天發生，
+    # 所以先做一次初始化：把目前已是取消狀態的舊訂單全部標記為已認列。
+    try:
+        with open("sl_cancelled_seen.json") as f:
+            cancel_seen = set(json.load(f))
+    except FileNotFoundError:
+        print("[SL] 首次執行，初始化已取消訂單清單（掃描近 %d 天）…" % CANCEL_SEED_DAYS)
+        cancel_seen = set()
+        seed_start = (TODAY - timedelta(days=CANCEL_SEED_DAYS)).strftime("%Y-%m-%dT00:00:00+08:00")
+        seed_end   = (TODAY - timedelta(days=DAYS_BACK + 1)).strftime("%Y-%m-%dT23:59:59+08:00")
+        try:
+            for o in sl_fetch(seed_start, seed_end, by_updated=True):
+                if o.get("status") == "cancelled":
+                    cancel_seen.add(o["id"])
+            print(f"[SL] 初始化完成，標記 {len(cancel_seen)} 筆既有取消單")
+        except Exception as e:
+            print(f"[SL] 初始化失敗（取消金額首日可能偏高）: {e}")
+
     for i in range(DAYS_BACK, -1, -1):
         d = (TODAY - timedelta(days=i)).strftime("%Y-%m-%d")
         start = f"{d}T00:00:00+08:00"
@@ -144,7 +186,16 @@ def update_shopline():
         try:
             orders = sl_fetch(start, end)
             return_orders = sl_fetch_returns(d)
-            cache[d] = sl_agg(orders, return_orders)
+            # 取消要記在「變動發生當日」：抓當天被更新、且狀態為已取消的訂單。
+            # seen 記錄已認列過的取消單，避免同一筆在之後又被更新時重複計入。
+            cancel_amt = cancel_cnt = 0
+            for o in sl_fetch(start, end, by_updated=True):
+                if o.get("status") != "cancelled" or o["id"] in cancel_seen:
+                    continue
+                cancel_seen.add(o["id"])
+                cancel_amt += (o.get("total") or {}).get("dollars", 0) or 0
+                cancel_cnt += 1
+            cache[d] = sl_agg(orders, return_orders, cancel_amt, cancel_cnt)
             print(f"[SL-returns] {d}: {len(return_orders)} return orders, returns={cache[d]['returns']}")
 
             items_map, disc_map = {}, {}
@@ -190,8 +241,8 @@ def update_shopline():
         except Exception as e:
             print(f"[SL] {d} error: {e}")
 
-    # 退貨單在訂單成立後 2~3 週才結算成「已退款」，DAYS_BACK=7 抓不到。
-    # 退貨單 API 很輕，這裡單獨把近 RET_DAYS_BACK 天重掃一次，只更新 returns/revenue。
+    # 退貨單按成立日歸屬，但之後可能被取消或調整金額。退貨單 API 很輕，
+    # 這裡單獨把近 RET_DAYS_BACK 天重掃一次，只更新 returns/revenue。
     for i in range(RET_DAYS_BACK, DAYS_BACK, -1):
         d = (TODAY - timedelta(days=i)).strftime("%Y-%m-%d")
         if d not in cache:
@@ -207,6 +258,8 @@ def update_shopline():
         except Exception as e:
             print(f"[SL-returns] {d} error: {e}")
 
+    with open("sl_cancelled_seen.json", "w") as f:
+        json.dump(sorted(cancel_seen), f)
     with open("sl_cache.json", "w") as f:
         json.dump(cache, f, ensure_ascii=False)
     with open("sl_items_cache.json", "w") as f:

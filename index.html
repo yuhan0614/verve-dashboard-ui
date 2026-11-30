@@ -2702,16 +2702,14 @@ function renderSholine(json, since, until, trendData, gDaily, prev, prevTrendDat
   }), {gmv:0, revenue:0, orders:0, returns:0, cancelled:0, sessions:0, adSpend:0});
   const aov = total.orders > 0 ? total.gmv/total.orders : 0;
   const retCancelPct = total.gmv > 0 ? ((total.returns+total.cancelled)/total.gmv*100).toFixed(1) : '0.0';
-  // 退貨單要到訂單成立後 2~3 週才結算成「已退款」才抓得到：
-  // 15 天約可抓到最終退貨的 91%、30 天約 98%。區間若含最近 14 天，退貨會低估、營業額略偏高。
-  const RET_SETTLE_DAYS = 14;
-  const retCutoff = new Date(Date.now() - RET_SETTLE_DAYS*864e5).toISOString().slice(0,10);
-  const retGap = (until || '') >= retCutoff;
-  const retWarnIcon = retGap ? ' <span title="最近兩週的退貨尚未結算完成，退貨金額會低估、營業額略偏高" style="color:#C2342A;cursor:help">⚠</span>' : '';
-  const retWarnBanner = retGap ? `<div style="margin-bottom:14px;padding:10px 14px;border:1px solid #E7C9A9;background:#FDF6EC;border-radius:6px;font-size:13px;line-height:1.6;color:#6B4E2E">
-      <strong>⚠ 最近兩週的退貨尚未結算完成</strong>　—　退貨單要到訂單成立後 2~3 週才會結算為「已退款」，因此這段期間的<strong>退貨金額會低估、總營業額略為偏高</strong>。
-      經驗值：15 天可抓到最終退貨的約 <strong>91%</strong>、30 天約 <strong>98%</strong>，想抓準可把區間結束日往前推兩週。
-    </div>` : '';
+  // 口徑比照 SHOPLINE 後台（Shoplytics 首頁）：退貨於「退貨單成立當日」認列、不等退款跑完；
+  // 取消於「取消動作發生當日」認列。唯一已知落差是後台公式裡的「退貨調整項」，API 取不到，
+  // 實測約佔退貨金額 6%，另有「編輯總額」一項金額極小。
+  const retWarnIcon = ' <span title="退貨未含後台的人工調整項（實測約 6%），與後台可能有小幅落差" style="color:#A8690C;cursor:help">ⓘ</span>';
+  const retWarnBanner = `<div style="margin-bottom:14px;padding:10px 14px;border:1px solid #E7C9A9;background:#FDF6EC;border-radius:6px;font-size:13px;line-height:1.6;color:#6B4E2E">
+      <strong>ⓘ 口徑說明</strong>　—　本頁數字比照 SHOPLINE 後台：<strong>退貨以退貨單成立日認列</strong>（不等退款完成）、<strong>取消以取消當日認列</strong>（不回溯到下單日）。
+      唯一落差是後台公式中的「退貨調整項」，API 無法取得，實測約佔退貨金額 <strong>6%</strong>，因此總營業額可能略低於後台。
+    </div>`;
   const siteRoas = total.adSpend > 0 ? total.gmv/total.adSpend : 0;
 
   // 前同期
