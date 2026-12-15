@@ -358,7 +358,22 @@ def update_ga4():
     id_start = max((TODAY - timedelta(days=30)).strftime("%Y-%m-%d"), "2026-12-09")
     new_camp += [r for r in ga4_fetch(client, ["date", "sessionCampaignName"], GA4_METRICS, id_start, end_date)
                  if re.fullmatch(r"\d{15,}", r["sessionCampaignName"])]
-    camp_map = {(r["date"], r["sessionCampaignName"]): r for r in cache.get("daily_campaigns", [])}
+    # 2026/12/16 起 UTM 多帶 utm_id（Meta 活動 ID）：有 ID 就記在 ID 底下，沒有才用活動名稱，同名活動才分得開
+    uid_start = max(id_start, "2026-12-16")
+    uid_cut = uid_start.replace("-", "")
+    by_id = {}
+    for r in ga4_fetch(client, ["date", "sessionCampaignName", "sessionManualCampaignId"], GA4_METRICS[:5], uid_start, end_date):
+        uid = r.pop("sessionManualCampaignId")
+        if re.fullmatch(r"\d{15,}", uid):
+            r["sessionCampaignName"] = uid
+        name = r["sessionCampaignName"]
+        if not (name.startswith(CAMP_PREFIX) or re.fullmatch(r"\d{15,}", name)):
+            continue
+        prev = by_id.setdefault((r["date"], name), {"date": r["date"], "sessionCampaignName": name})
+        for m in GA4_METRICS[:5]:
+            prev[m.name] = str(float(prev.get(m.name, 0)) + float(r[m.name]))
+    new_camp = [r for r in new_camp if r["date"] < uid_cut] + list(by_id.values())
+    camp_map = {(r["date"], r["sessionCampaignName"]): r for r in cache.get("daily_campaigns", []) if r["date"] < uid_cut}
     for r in new_camp:
         camp_map[(r["date"], r["sessionCampaignName"])] = r
     cache["daily_campaigns"] = sorted(camp_map.values(), key=lambda r: (r["date"], r["sessionCampaignName"]))
