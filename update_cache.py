@@ -2,7 +2,7 @@
 Daily incremental cache update for GitHub Pages.
 Fetches last DAYS_BACK days from SHOPLINE API, GA4, and Meta, merges into existing JSON files.
 """
-import json, os, gzip, requests
+import json, os, re, gzip, requests
 from datetime import datetime, timedelta, timezone
 from google.analytics.data_v1beta import BetaAnalyticsDataClient
 from google.analytics.data_v1beta.types import RunReportRequest, DateRange, Metric, Dimension
@@ -353,6 +353,11 @@ def update_ga4():
     CAMP_PREFIX = ("VERVE_", "SEM_", "sem", "Pmax", "pmax")
     new_camp = [r for r in ga4_fetch(client, ["date", "sessionCampaignName"], GA4_METRICS, start_date, end_date, limit=5000)
                 if r["sessionCampaignName"].startswith(CAMP_PREFIX)]
+    # Meta 廣告沒帶 UTM 時會把活動 ID 放進 utm_campaign，保留下來讓前端用 ID 對回活動。
+    # 回看 30 天補齊；2026/12/09 以前不收，避免已交付的歷史數字變動
+    id_start = max((TODAY - timedelta(days=30)).strftime("%Y-%m-%d"), "2026-12-09")
+    new_camp += [r for r in ga4_fetch(client, ["date", "sessionCampaignName"], GA4_METRICS, id_start, end_date)
+                 if re.fullmatch(r"\d{15,}", r["sessionCampaignName"])]
     camp_map = {(r["date"], r["sessionCampaignName"]): r for r in cache.get("daily_campaigns", [])}
     for r in new_camp:
         camp_map[(r["date"], r["sessionCampaignName"])] = r
