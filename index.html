@@ -278,17 +278,15 @@ const isMetaSM   = r => META_SM.includes(smKey(r)) || isMetaUntagged(r);
 const isGoogleSM = r => GOOGLE_SM.includes(smKey(r));
 const isAdSM     = r => isMetaSM(r) || isGoogleSM(r);
 
-// 漏帶 UTM 的期間只有女裝活動受影響，這段的營收補給女裝（GA4 的活動名稱為 CPA_女性）
-const META_UTM_GAPS = [{ since:'20261209', until:'20261215', campaign:'VERVE_購買_CPA_女性' }];
-// 活動改名後，{{campaign.name}} 仍沿用第一次發布的名稱，要對回 GA4 看到的那個
-const META_UTM_ALIAS = { 'VERVE_購買_ROAS_女性': 'VERVE_購買_CPA_女性' };
-const metaUtmKey = name => META_UTM_ALIAS[name] || name;
-
-function ga4UntaggedCampRows(smRows) {
-  return (smRows||[]).filter(isMetaUntagged).flatMap(r => {
-    const gap = META_UTM_GAPS.find(g => String(r.date) >= g.since && String(r.date) <= g.until);
-    return gap ? [{ date:r.date, sessionCampaignName:gap.campaign, totalRevenue:parseFloat(r.totalRevenue||0) }] : [];
-  });
+// 活動在 GA4 可能出現的 utm_campaign：活動 ID（沒帶 UTM 時 Meta 自動帶入），以及用過的所有名稱（含改名前）。
+// 區間在 META_UNTAGGED_SINCE 之前的不套用舊名稱，已交付的數字不變
+// 只認活動 ID 的活動：名稱跟改名前的 VERVE_購買_ROAS_女性 相同，用名稱歸因的營收都算舊活動的
+const META_ID_ONLY = new Set(['120255370689200274']);
+function metaUtmKeys(id, name, until) {
+  if (META_ID_ONLY.has(id)) return [id];
+  const keys = new Set([id, name]);
+  if (until.replace(/-/g,'') >= META_UNTAGGED_SINCE) for (const x of (allCampDaily||[])) if (x.campaign_id === id) keys.add(x.campaign_name);
+  return [...keys].filter(Boolean);
 }
 
 // GA4 以 utm_campaign 歸因的營收。Meta 的 utm 直接等於活動名稱；Google 只打到 sem / pmax 層級
@@ -520,8 +518,7 @@ async function fetchData(forceRefresh = false) {
       loadGa4File('ga4_source_medium', since.replace(/-/g,'')),
       loadGa4File('ga4_campaigns', since.replace(/-/g,'')),
     ]);
-    ga4CampRows = (Array.isArray(ga4CampTxt) ? ga4CampTxt : safeParse(ga4CampTxt, []))
-      .concat(ga4UntaggedCampRows(ga4SmTxt));
+    ga4CampRows = Array.isArray(ga4CampTxt) ? ga4CampTxt : safeParse(ga4CampTxt, []);
     const metaCache = mergeMetaLive(safeParse(metaResult, {}), await metaLivePromise);
     const trendData     = metaAgg(metaCache.daily     || [], since, until, ['date_start']);
     const prevTrendData = metaAgg(metaCache.daily     || [], prev.since, prev.until, ['date_start']);
@@ -650,6 +647,8 @@ function renderPerf(camps, trend, since, until, prevTrendData) {
   const cpa = total.purchase > 0 ? total.spend/total.purchase : 0;
   const sorted = [...camps].sort((a,b)=>(b.spend||0)-(a.spend||0));
   const maxSpend = sorted[0]?.spend || 1;
+  const _utmKeys = {};
+  const utmKeysOf = r => _utmKeys[r.campaign_id + '|' + r.campaign_name] ??= metaUtmKeys(r.campaign_id, r.campaign_name, until);
 
   const pt = sumRows(prevTrendData||[]);
   const prevRoas = pt.spend > 0 ? pt.purchase_value/pt.spend : 0;
@@ -694,20 +693,21 @@ function renderPerf(camps, trend, since, until, prevTrendData) {
           <thead><tr>
             <th>廣告活動</th><th>花費</th><th>佔比</th><th>曝光</th><th>CTR</th>
             <th>連結點擊</th><th>CPLC</th><th>加車</th><th>購買</th><th>轉換值</th><th>ROAS</th><th>CPA</th>
-            <th title="GA4 以 utm_campaign 歸因的營收 ÷ 花費。2026/12/09–12/15 女裝漏帶 UTM，已補回 ig / fb / th paid 的營收；標「群」者為共用同一個 utm_campaign 的活動合計">GA4 ROAS</th>
+            <th title="GA4 以 utm_campaign 歸因的營收 ÷ 花費。沒帶 UTM 的廣告以活動 ID 對應（2026/12/09 起）；標「群」者為共用同一個 utm_campaign 的活動合計">GA4 ROAS</th>
           </tr></thead>
           ${sorted.map((r,ci) => {
             const pct = total.spend > 0 ? (r.spend/total.spend*100).toFixed(1) : '0';
             const bw = Math.round(r.spend/maxSpend*80);
             const subId = 'metacamp-' + ci;
-            const utmK = metaUtmKey(r.campaign_name);
-            const g4 = ga4CampRevByGrain([utmK], since, until, perfGrain);
+            const ownKeys = new Set(utmKeysOf(r));
             // 共用同一個 utm_campaign 的活動在 GA4 分不開，用同組花費合計算，標「群」
-            const peers = sorted.filter(x => metaUtmKey(x.campaign_name) === utmK);
+            const peers = sorted.filter(x => utmKeysOf(x).some(k => ownKeys.has(k)));
+            const grpKeys = [...new Set(peers.flatMap(utmKeysOf))];
+            const g4 = ga4CampRevByGrain(grpKeys, since, until, perfGrain);
             const peerIds = new Set(peers.map(x => x.campaign_id));
             const peerNames = [...new Set(peers.map(x => x.campaign_name))];
             const grpSpend = peers.reduce((a,x) => a + (x.spend||0), 0);
-            const grpNote = peers.length > 1 ? `GA4 utm_campaign「${utmK}」為以下活動合計：${peerNames.join('、')}` : '';
+            const grpNote = peers.length > 1 ? `GA4 utm_campaign 同名，為以下活動合計：${peerNames.join('、')}` : '';
             const g4Spend = {};
             (allCampDaily||[]).filter(x => peerIds.has(x.campaign_id) && x.date_start >= since && x.date_start <= until)
               .forEach(x => { const { label } = dayGrainKey(x.date_start, perfGrain); g4Spend[label] = (g4Spend[label]||0) + (x.spend||0); });
@@ -733,7 +733,7 @@ function renderPerf(camps, trend, since, until, prevTrendData) {
                 <td>${fmtM(r.purchase_value)}</td>
                 <td class="${rc(r.roas)}">${r.roas?r.roas.toFixed(2)+'x':'<span class="na">—</span>'}</td>
                 <td>${fmtM(r.cpa)}</td>
-                ${ga4RoasCell(ga4CampRevenue([utmK], since, until), grpSpend, grpNote)}
+                ${ga4RoasCell(ga4CampRevenue(grpKeys, since, until), grpSpend, grpNote)}
               </tr>
             </tbody>
             <tbody id="${subId}" style="display:none">${subs.map(x => `<tr style="background:#f7f9fc">
@@ -758,7 +758,7 @@ function renderPerf(camps, trend, since, until, prevTrendData) {
             ct.cplc = ct.link_clicks>0 ? ct.spend/ct.link_clicks : 0;
             ct.roas = ct.spend>0 ? ct.purchase_value/ct.spend : 0;
             ct.cpa  = ct.purchase>0 ? ct.spend/ct.purchase : 0;
-            const g4t = ga4CampRevByGrain(sorted.map(r => metaUtmKey(r.campaign_name)), since, until, perfGrain);
+            const g4t = ga4CampRevByGrain(sorted.flatMap(utmKeysOf), since, until, perfGrain);
             const subs = bucketByGrain(
               (allCampDaily||[]).filter(x => x.date_start >= since && x.date_start <= until)
                                 .sort((a,b) => a.date_start > b.date_start ? 1 : -1),
@@ -780,7 +780,7 @@ function renderPerf(camps, trend, since, until, prevTrendData) {
                 <td>${fmtM(ct.purchase_value)}</td>
                 <td class="${rc(ct.roas)}">${ct.roas?ct.roas.toFixed(2)+'x':'<span class="na">—</span>'}</td>
                 <td>${fmtM(ct.cpa)}</td>
-                ${ga4RoasCell(ga4CampRevenue(sorted.map(r => metaUtmKey(r.campaign_name)), since, until), ct.spend, '')}
+                ${ga4RoasCell(ga4CampRevenue(sorted.flatMap(utmKeysOf), since, until), ct.spend, '')}
               </tr>
             </tbody>
             <tbody id="metacamp-total" style="display:none">${subs.map(x => `<tr style="background:#eaf2fe">
