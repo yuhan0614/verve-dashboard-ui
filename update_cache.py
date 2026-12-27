@@ -11,6 +11,7 @@ from google.oauth2 import service_account
 TZ          = timezone(timedelta(hours=8))
 TODAY       = datetime.now(TZ)
 DAYS_BACK   = 7   # fetch last 7 days to cover any late-arriving orders
+SOFT_FAILURES = []   # 不中斷整支腳本、但要讓 workflow 報錯的失敗
 RET_DAYS_BACK = 30  # 退貨單另外回掃 30 天，補抓後來被取消或調整金額的退貨單
 CANCEL_SEED_DAYS = 120  # 首次執行時，往前掃多少天來標記「既有的取消單」
 
@@ -581,6 +582,7 @@ def update_meta():
             new_assets.extend(rows)
             print(f"[Meta] {bd}: {len(rows)} rows")
         except Exception as e:
+            SOFT_FAILURES.append(f"Meta {bd}：{e}")
             print(f"[Meta] {bd} SKIPPED — {e}")
     if new_assets:
         cache["assets"] = merge(
@@ -589,9 +591,11 @@ def update_meta():
         print(f"[Meta] assets total: {len(cache['assets'])} rows")
 
     try:
-        cache["ad_urls"] = meta_fetch_ad_urls()
-        print(f"[Meta] ad_urls: {len(cache['ad_urls'])} ads")
+        fresh_urls = meta_fetch_ad_urls()
+        cache["ad_urls"] = {**cache.get("ad_urls", {}), **fresh_urls}
+        print(f"[Meta] ad_urls: 本次 {len(fresh_urls)} 筆，累計 {len(cache['ad_urls'])} 筆")
     except Exception as e:
+        SOFT_FAILURES.append(f"Meta ad_urls：{e}")
         print(f"[Meta] ad_urls SKIPPED — {e}")
 
     cache["updated"] = end
@@ -678,6 +682,8 @@ if __name__ == "__main__":
         except Exception as e:
             failures.append(f"{label}：{e}")
             print(f"[{label}] FAILED — {e}")
+
+    failures.extend(SOFT_FAILURES)
 
     # 即使沒丟出例外，也要確認資料真的有推進到近期（避免靜默失效）
     yesterday = (TODAY - timedelta(days=1)).strftime("%Y-%m-%d")
